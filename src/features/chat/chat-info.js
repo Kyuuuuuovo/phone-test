@@ -334,6 +334,20 @@ async function importSessionFromFile(file) {
 
   const msgIdMap = new Map();
   for (const m of data.chatMessages || []) msgIdMap.set(m.id, db.newId());
+  // 记忆也换新 id,并且记忆 ↔ 消息之间的互相指向要一起换:memory.fromMsgId /
+  // toMsgId 指消息,message.archivedIntoMemoryId 指记忆。不换的话,导入后一用
+  // 「从这里重新总结」就找不到记忆的终点消息,会把记忆当孤儿全部删掉,而被它们
+  // 归档的消息仍是归档状态 —— 那一段 AI 从此看不到。
+  const memIdMap = new Map();
+  for (const mem of data.memories || []) memIdMap.set(mem.id, db.newId());
+  const groupIdMap = new Map();
+  const remapGroup = (g) => {
+    if (!g) return g;
+    if (!groupIdMap.has(g)) groupIdMap.set(g, db.newId());
+    return groupIdMap.get(g);
+  };
+  const remapId = (map, id) => (id && map.has(id) ? map.get(id) : id);
+
   for (const m of data.chatMessages || []) {
     const remappedActions = (m.actions || []).map(a => {
       if (a.type === 'reply' && a.quoteMsgId && msgIdMap.has(a.quoteMsgId)) {
@@ -346,14 +360,18 @@ async function importSessionFromFile(file) {
       id: msgIdMap.get(m.id),
       sessionId: newSid,
       actions: remappedActions,
+      ...(m.archivedIntoMemoryId ? { archivedIntoMemoryId: remapId(memIdMap, m.archivedIntoMemoryId) } : {}),
     });
   }
 
   for (const mem of data.memories || []) {
     await db.set('memories', {
       ...mem,
-      id: db.newId(),
+      id: memIdMap.get(mem.id),
       sessionId: newSid,
+      fromMsgId: remapId(msgIdMap, mem.fromMsgId),
+      toMsgId: remapId(msgIdMap, mem.toMsgId),
+      ...(mem.groupId ? { groupId: remapGroup(mem.groupId) } : {}),
     });
   }
 

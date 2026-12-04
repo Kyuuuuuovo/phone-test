@@ -377,6 +377,7 @@ export async function updateSettings(fn) {
     getReq.onerror = () => reject(getReq.error);
     tx.oncomplete  = () => resolve();
     tx.onerror     = () => reject(tx.error);
+    tx.onabort     = () => reject(tx.error || new Error('tx aborted'));
   });
 }
 
@@ -384,15 +385,32 @@ export async function updateSettings(fn) {
 // 全失败。data-backup 导入用的:之前 `await db.clear() + for await db.set()`
 // 不原子,中途崩了 store 半空,这个一次性保证。
 export async function txnReplace(storeName, rows) {
+  return txnReplaceMany({ [storeName]: rows });
+}
+
+// 多 store 整体替换 — 所有 store 的 clear + puts 在同一个 tx 内。导入备份用:
+// 每张表各开一个 tx 时,中途某张表失败(存储满 / 某行缺 id)会留下「前几张是
+// 新数据、后几张是旧数据」的混合状态。put 同步抛错(缺 keyPath 字段等)时
+// 必须 abort,否则已排队的 clear 和前几行照样提交。
+export async function txnReplaceMany(plan) {
   if (!_db) throw new Error('db not initialized — call db.init() first');
+  const stores = Object.keys(plan);
+  if (stores.length === 0) return;
   return new Promise((resolve, reject) => {
-    const tx = _db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    store.clear();
-    for (const row of rows) store.put(row);
+    const tx = _db.transaction(stores, 'readwrite');
     tx.oncomplete = () => resolve();
     tx.onerror    = () => reject(tx.error);
     tx.onabort    = () => reject(tx.error || new Error('tx aborted'));
+    try {
+      for (const name of stores) {
+        const store = tx.objectStore(name);
+        store.clear();
+        for (const row of plan[name]) store.put(row);
+      }
+    } catch (e) {
+      try { tx.abort(); } catch (_) {}
+      reject(e);
+    }
   });
 }
 
@@ -408,12 +426,58 @@ export async function txnPut(plan) {
   if (stores.length === 0) return;
   return new Promise((resolve, reject) => {
     const tx = _db.transaction(stores, 'readwrite');
-    for (const name of stores) {
-      const store = tx.objectStore(name);
-      for (const row of plan[name]) store.put(row);
-    }
     tx.oncomplete = () => resolve();
     tx.onerror    = () => reject(tx.error);
+    tx.onabort    = () => reject(tx.error || new Error('tx aborted'));
+    try {
+      for (const name of stores) {
+        const store = tx.objectStore(name);
+        for (const row of plan[name]) store.put(row);
+      }
+    } catch (e) {
+      try { tx.abort(); } catch (_) {}
+      reject(e);
+    }
+  });
+}
+
+// 同一个 tx 里:先 put 新行,再对已存在的行做「读最新 → fn 改 → 写回」。
+// `puts` = { storeName: [rows] };`patches` = { storeName: [[key, fn], ...] }。
+// fn 必须同步;行不存在(期间被删)就跳过,不会把它写回来。用在「开头读一批行、
+// 等 AI 回来再写」的地方 —— 直接 put 开头读到的整行,会把等待期间别处的改动
+// (领红包、删消息)盖掉。
+export async function txnPutPatch(puts = {}, patches = {}) {
+  if (!_db) throw new Error('db not initialized — call db.init() first');
+  const stores = [...new Set([...Object.keys(puts), ...Object.keys(patches)])];
+  if (stores.length === 0) return;
+  return new Promise((resolve, reject) => {
+    const tx = _db.transaction(stores, 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onerror    = () => reject(tx.error);
+    tx.onabort    = () => reject(tx.error || new Error('tx aborted'));
+    const fail = (e) => { try { tx.abort(); } catch (_) {} reject(e); };
+    try {
+      for (const [name, rows] of Object.entries(puts)) {
+        const store = tx.objectStore(name);
+        for (const row of rows) store.put(row);
+      }
+      for (const [name, list] of Object.entries(patches)) {
+        const store = tx.objectStore(name);
+        for (const [key, fn] of list) {
+          const getReq = store.get(key);
+          getReq.onsuccess = () => {
+            const current = getReq.result;
+            if (!current) return;
+            try {
+              const next = fn(current) || current;
+              store.put(next);
+            } catch (e) { fail(e); }
+          };
+        }
+      }
+    } catch (e) {
+      fail(e);
+    }
   });
 }
 
@@ -441,6 +505,35 @@ export async function updateRow(storeName, key, fn, seed = null) {
     getReq.onerror = () => reject(getReq.error);
     tx.oncomplete  = () => resolve();
     tx.onerror     = () => reject(tx.error);
+    tx.onabort     = () => reject(tx.error || new Error('tx aborted'));
+  });
+}
+
+// 跟 updateRow 一样单 tx 读改写,但行不存在就什么都不写,resolve(false)。
+// 用在「开头读、等完 AI 再写回」的地方:等待期间用户把这行删了,不该让它复活。
+export async function patchRow(storeName, key, fn) {
+  if (!_db) throw new Error('db not initialized — call db.init() first');
+  return new Promise((resolve, reject) => {
+    const tx = _db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    let found = false;
+    const getReq = store.get(key);
+    getReq.onsuccess = () => {
+      const current = getReq.result;
+      if (!current) return;
+      found = true;
+      try {
+        const next = fn(current) || current;
+        store.put(next);
+      } catch (e) {
+        try { tx.abort(); } catch (_) {}
+        reject(e);
+      }
+    };
+    getReq.onerror = () => reject(getReq.error);
+    tx.oncomplete  = () => resolve(found);
+    tx.onerror     = () => reject(tx.error);
+    tx.onabort     = () => reject(tx.error || new Error('tx aborted'));
   });
 }
 

@@ -194,10 +194,18 @@ export async function mountCharacterDetail(container, params, router) {
   };
 
   const onDelete = async () => {
-    const sessions = (await db.query('chatSessions', 'characterId', id));
-    const msg = sessions.length > 0
-      ? `删除角色「${character.name}」会同时删 ${sessions.length} 个对话(连同消息和记忆)。世界书本体不动。继续?`
-      : `删除角色「${character.name}」?`;
+    // 群聊(participantIds ≥ 2)里 characterId 存的是第一个成员;删这个成员时
+    // 不能把整个群连消息一起删掉,只把 ta 移出。只有单聊才整条删。
+    const isGroup = (s) => Array.isArray(s.participantIds) && s.participantIds.length >= 2;
+    const related = (await db.getAll('chatSessions')).filter(s =>
+      s.characterId === id || (Array.isArray(s.participantIds) && s.participantIds.includes(id)));
+    const soloSessions  = related.filter(s => !isGroup(s));
+    const groupSessions = related.filter(isGroup);
+    const parts = [];
+    if (soloSessions.length > 0) parts.push(`${soloSessions.length} 个对话(连同消息和记忆)`);
+    parts.push('ta 的监控、行程、千纸鹤和用户画像');
+    const groupNote = groupSessions.length > 0 ? `${groupSessions.length} 个群聊只把 ta 移出。` : '';
+    const msg = `删除角色「${character.name}」会同时删 ${parts.join('、')}。${groupNote}世界书本体不动。继续?`;
     if (!await openConfirm(container, {
       title: '删除角色',
       message: msg,
@@ -205,13 +213,32 @@ export async function mountCharacterDetail(container, params, router) {
       danger: true,
     })) return;
     // Cascade: sessions → their messages + memories, then sessions themselves
-    for (const s of sessions) {
+    for (const s of soloSessions) {
       await db.deleteSessionCascade(s.id);  // 含 favorites + embeddings
       await db.del('chatSessions', s.id);
+    }
+    for (const s of groupSessions) {
+      await db.patchRow('chatSessions', s.id, row => {
+        row.participantIds = (row.participantIds || []).filter(pid => pid !== id);
+        if (row.characterId === id) row.characterId = row.participantIds[0] || null;
+      });
     }
     // Cascade: worldbook bindings owned by this character
     const bindings = await db.query('characterWorldbooks', 'characterId', id);
     for (const b of bindings) await db.del('characterWorldbooks', b.id);
+    // Cascade: 其它按角色挂的数据。之前只清会话和世界书,摄像头 / 行程 / 千纸鹤 /
+    // 用户画像都留着:未拆的千纸鹤永远拆不开也删不掉,行程时间轴多出一列「?」。
+    for (const cam of await db.query('cameras', 'characterId', id)) await db.del('cameras', cam.id);
+    for (const log of await db.query('activityLog', 'characterId', id)) await db.del('activityLog', log.id);
+    for (const e of await db.query('schedule', 'characterId', id)) {
+      if (e.who === 'character') await db.del('schedule', e.id);
+    }
+    for (const k of await db.query('keepsakes', 'characterId', id)) await db.del('keepsakes', k.id);
+    for (const p of await db.query('userProfiles', 'characterId', id)) await db.del('userProfiles', p.id);
+    // 纪念日是用户自己的记录,只解除关联、不删。
+    for (const ms of await db.query('milestones', 'characterId', id)) {
+      await db.patchRow('milestones', ms.id, row => { row.characterId = null; });
+    }
     await db.del('characters', id);
     router.back();
   };

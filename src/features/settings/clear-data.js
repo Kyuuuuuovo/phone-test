@@ -6,6 +6,8 @@
 
 import * as db from '../../core/db.js';
 import { openConfirm } from '../../core/modal.js';
+import * as ai from '../../core/ai.js';
+import { ensureBearExists } from '../../core/pet.js';
 
 // 每类 → 一组 store。注释里写清楚清掉会丢什么,提示文案直接给用户看。
 const CATEGORIES = [
@@ -15,7 +17,10 @@ const CATEGORIES = [
   { key: 'persona',   label: '人设',           hint: '玩家人设库', stores: ['personas'] },
   { key: 'wallet',    label: '钱包',           hint: '余额(流水由聊天记录决定)', stores: ['wallet'] },
   { key: 'favorites', label: '收藏',           hint: '收藏的消息', stores: ['favorites'] },
-  { key: 'schedule',  label: '行程 & 打卡',     hint: '日程、打卡类型和打卡记录', stores: ['schedule', 'checkinTypes', 'checkins'] },
+  // checkinTypes / checkins 不整表清:生理期配置挂在 checkinTypes 里 kind='period'
+  // 那一条上,整表清会把它连同经期记录一起删掉。下面 onClear 里只删普通打卡。
+  { key: 'schedule',  label: '行程 & 打卡',     hint: '日程、打卡类型和打卡记录', stores: ['schedule'] },
+  { key: 'moments',   label: '朋友圈',         hint: '动态、点赞和评论', stores: ['moments'] },
   { key: 'cycle',     label: '生理期',         hint: '周期配置和症状记录', stores: ['cycle', 'cycleSymptoms'] },
   { key: 'monitor',   label: '监控',           hint: '摄像头和画面历史', stores: ['cameras', 'activityLog'] },
   { key: 'drift',     label: '漂流瓶 & 千纸鹤', hint: '漂流瓶、千纸鹤记录', stores: ['bottles', 'keepsakes'] },
@@ -76,11 +81,28 @@ export async function mountClearData(container, params, router) {
       status.className = 'form-status';
       status.textContent = '清空中…';
       const keys = picked.map(c => c.key);
-      // 收集要清的 store。embeddings 跨 记忆/世界书 共用,任一选中就清。
+      // 收集要清的 store。embeddings 跨 记忆/世界书 共用:清世界书时整表清
+      // (条目都没了,记忆向量不清也行但没必要分);只清记忆时只删记忆的向量 ——
+      // 世界书向量只在条目内容改动时才重新生成,整表清掉会让「向量触发」的
+      // 条目静默失效。
       const stores = new Set();
       for (const c of picked) for (const s of c.stores) stores.add(s);
-      if (keys.includes('memory') || keys.includes('worldbook')) stores.add('embeddings');
+      if (keys.includes('worldbook')) stores.add('embeddings');
       for (const name of stores) await db.clear(name);
+      if (keys.includes('memory') && !keys.includes('worldbook')) {
+        const memEmbs = await db.query('embeddings', 'sourceType', 'memory');
+        for (const e of memEmbs) await db.del('embeddings', e.id);
+      }
+      // 普通打卡:删掉非 period 的类型和它们的打卡记录,生理期那条留着
+      // (要清生理期得勾「生理期」)。
+      if (keys.includes('schedule')) {
+        const normalTypes = (await db.getAll('checkinTypes')).filter(t => t.kind !== 'period');
+        for (const t of normalTypes) {
+          const cks = await db.query('checkins', 'typeId', t.id);
+          for (const c of cks) await db.del('checkins', c.id);
+          await db.del('checkinTypes', t.id);
+        }
+      }
       // 生理期 type 挂在 checkinTypes(kind='period'),db.clear 整个 store 会误删
       // 普通打卡 —— 所以这里精确删 period type + 它的 checkin(只在选了「生理期」时)。
       if (keys.includes('cycle')) {
@@ -91,9 +113,12 @@ export async function mountClearData(container, params, router) {
           await db.del('checkinTypes', pt.id);
         }
       }
-      // settings 内联状态收尾:布局字段(角色/装饰相关)+ 悬空引用。
+      // settings 内联状态收尾:布局字段 + 悬空引用。
+      // 首页布局只在清「桌面装饰」时重置(回到新装时的样子,迁移会重跑)。只清
+      // 「角色 & 对话」时不能动:widget 还在,删掉迁移标记会让迁移把所有 widget
+      // 重新叠进第一列,超出的被挤回格子里互相重叠。
       await db.updateSettings(s => {
-        if (keys.includes('widgets') || keys.includes('chars')) {
+        if (keys.includes('widgets')) {
           delete s.tileOrder; delete s.dockOrder; delete s.unifiedGridV1;
           delete s.favoritesMigratedV1; delete s.rowsClampV1; delete s.appIconOverrides;
         }
@@ -105,6 +130,9 @@ export async function mountClearData(container, params, router) {
         if (keys.includes('api'))     s.activeApiConfigId = null;
         return s;
       });
+      // 桌宠的角色和会话(__bear__)也在 characters / chatSessions 里,清掉后
+      // 平时只在启动时补建 —— 这里立刻补回来,不用刷新桌宠聊天也能用。
+      if (keys.includes('chars')) await ensureBearExists(db, ai.getActiveApiConfig);
       status.textContent = `已清除:${labels}`;
       status.className = 'form-status success';
       // 取消勾选,避免重复点

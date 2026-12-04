@@ -346,9 +346,15 @@ async function _requestReplyImpl(sessionId, { regenHint, signal, speakerCharacte
     createdAt: now,
   });
 
+  // 只改 lastMessageAt,而且是在最新的那一行上改:session 是请求前读的,等 AI
+  // 的这几秒到几十秒里用户可能置顶、改了会话开关(整行写回会被改回去),或者
+  // 干脆删了这个会话(整行写回会让它复活,刚写的回复也成了孤儿)。
   if (session) {
-    session.lastMessageAt = now;
-    await db.set('chatSessions', session);
+    const alive = await db.patchRow('chatSessions', sessionId, s => { s.lastMessageAt = now; });
+    if (!alive) {
+      await db.del('chatMessages', messageId);
+      return { messageId: null, actions, rawText, sessionGone: true };
+    }
   }
 
   await dispatchActions(actions, { sessionId, messageId });
