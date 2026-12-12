@@ -86,7 +86,9 @@ export async function generateMissingDays(sessionId, { onProgress, maxDays = 30 
   // Existing keys include both single-day rows AND original rows that have
   // been merged. We DON'T want to regenerate an original day even if it's
   // now hidden behind a merged row — that would create a duplicate.
-  const existingKeys = new Set(existing.map(t => t.dayKey));
+  // 老版本记忆压缩写的行漏了 dayKey,按 fromTs 补出日期,免得把那些天当成
+  // 「缺失」再生成一遍重复的。
+  const existingKeys = new Set(existing.map(t => t.dayKey || (t.fromTs != null ? dayKeyOf(t.fromTs) : null)).filter(Boolean));
 
   const allTodoKeys = [...byDay.keys()]
     .filter(k => !existingKeys.has(k))

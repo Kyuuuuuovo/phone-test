@@ -6,10 +6,9 @@
 // `.length` 是 undefined 导致行为不一致。所以 export 时 vector → Array.from,
 // import 时 → new Float32Array 还原。旧备份(object form)也兼容。
 //
-// 事务原子性:每个 store 的 clear + writes 在同一个 IDB tx 里跑(用 db
-// 暴露的 _db 不太礼貌,所以走 db.STORES 配合标准 api;原子性的"一个 store
-// 内 clear+puts"用 IDBTransaction 直接做)。中途崩了至少不会"一些 store
-// 空了另一些没动",每个 store 是原子的。
+// 事务原子性:备份里所有 store 的 clear + writes 在同一个 IDB tx 里跑
+// (db.txnReplaceMany),中途任何一步失败整体回滚,不会出现一部分表换成了
+// 备份、另一部分还是旧数据。
 
 import * as db from '../../core/db.js';
 import { openConfirm } from '../../core/modal.js';
@@ -115,17 +114,24 @@ export async function mountDataBackup(container, params, router) {
       try {
         status.className = 'form-status';
         status.textContent = '导入中…';
+        // 所有表放进同一个事务:每张表各开一个事务时,中途某张失败(存储满、
+        // 某行缺 id)会留下「前几张已是备份、后几张还是旧数据」的混合状态。
+        // 现在要么全部换成备份,要么一张都不动。
+        const plan = {};
         const counts = {};
         for (const name of Object.keys(db.STORES)) {
           if (Array.isArray(data[name])) {
             const rows = data[name].map(r => deserializeRow(name, r));
-            await db.txnReplace(name, rows);
+            plan[name] = rows;
             counts[name] = rows.length;
           }
         }
+        await db.txnReplaceMany(plan);
         const summary = Object.entries(counts).map(([k, v]) => `${k}=${v}`).join('  ');
-        status.textContent = `导入完成:\n${summary}`;
+        status.textContent = `导入完成,正在重新载入…\n${summary}`;
         status.className = 'form-status success';
+        // 主题、壁纸、桌宠、首页布局都是启动时读的,不重新载入就还是旧的。
+        setTimeout(() => location.reload(), 1200);
       } catch (e) {
         status.textContent = `导入失败:${String(e).slice(0, 300)}`;
         status.className = 'form-status error';

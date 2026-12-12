@@ -113,25 +113,42 @@ export async function generateReactionsFor(db, ai, momentId) {
     reactors = pickN(friends, 1 + Math.floor(Math.random() * MAX_REACTORS_PER_PASS));
   }
 
-  let likesAdded = 0, commentsAdded = 0;
+  // 新增的赞和评论另记一份,最后合并进「最新的那一行」:moment 是调 AI 前读的,
+  // 串行等 1–3 个好友的这段时间里,用户可能点了赞、写了评论,甚至删了这条动态,
+  // 整行写回会把这些改动盖掉、把删掉的动态写回来。moment 本身仍在内存里累加,
+  // 让后面的好友看得到前面好友刚写的评论。
+  const newLikes = [], newComments = [];
   for (const c of reactors) {
     try {
       const res = await reactOnce(ai, c, moment);
       if (res.like && !moment.likes.some(l => l.by === c.id)) {
-        moment.likes.push({ by: c.id, name: c.name || '' });
-        likesAdded++;
+        const like = { by: c.id, name: c.name || '' };
+        moment.likes.push(like);
+        newLikes.push(like);
       }
       if (res.comment) {
-        moment.comments.push({ id: db.newId(), by: c.id, name: c.name || '', text: res.comment, at: Date.now() });
-        commentsAdded++;
+        const comment = { id: db.newId(), by: c.id, name: c.name || '', text: res.comment, at: Date.now() };
+        moment.comments.push(comment);
+        newComments.push(comment);
       }
     } catch (e) {
       console.warn('[moments] 单个好友反应失败', c.id, e);
     }
   }
-  moment.reactedAt = Date.now();
-  await db.set('moments', moment);
-  return { ok: true, likesAdded, commentsAdded };
+  let likesAdded = 0;
+  const alive = await db.patchRow('moments', momentId, m => {
+    if (!Array.isArray(m.likes)) m.likes = [];
+    if (!Array.isArray(m.comments)) m.comments = [];
+    for (const like of newLikes) {
+      if (m.likes.some(l => l.by === like.by)) continue;
+      m.likes.push(like);
+      likesAdded++;
+    }
+    m.comments.push(...newComments);
+    m.reactedAt = Date.now();
+  });
+  if (!alive) return { ok: false, reason: 'not-found' };
+  return { ok: true, likesAdded, commentsAdded: newComments.length };
 }
 
 async function reactOnce(ai, character, moment) {

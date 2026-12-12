@@ -1039,7 +1039,20 @@ export async function buildUserProfileLine(characterId, sessionPersonaId, person
 // strictly enforce user/assistant alternation (oneapi, new-api etc.) don't
 // 400 us when the user batches several user-turn messages before letting
 // the AI reply.
-export async function buildMessageHistory(sessionId, maxRecent = 40, { speakerCharacterId } = {}) {
+// 历史窗口默认 40 条;记忆开着时至少要盖住「保留条数 + 缓冲」—— 设置页允许把
+// 这两项各调到 200,只发 40 条的话,超出部分既还没被压成记忆、也不发给模型,
+// 中间那段 AI 就看不到了。记忆关着时仍是 40(设置页写明关掉后旧消息不进视野)。
+const DEFAULT_HISTORY_WINDOW = 40;
+async function defaultHistoryWindow() {
+  const s = (await db.get('settings', 'default')) || {};
+  if (s.memoryEnabled === false) return DEFAULT_HISTORY_WINDOW;
+  const threshold = Number.isFinite(s.memoryThreshold) && s.memoryThreshold > 0 ? s.memoryThreshold : 20;
+  const buffer = Number.isFinite(s.memoryBuffer) && s.memoryBuffer >= 0 ? s.memoryBuffer : 0;
+  return Math.max(DEFAULT_HISTORY_WINDOW, threshold + buffer);
+}
+
+export async function buildMessageHistory(sessionId, maxRecent, { speakerCharacterId } = {}) {
+  if (!(maxRecent > 0)) maxRecent = await defaultHistoryWindow();
   const all = await db.query('chatMessages', 'sessionId', sessionId);
   const active = all.filter(m => !m.archived);
   active.sort((a, b) => a.createdAt - b.createdAt);
@@ -1692,9 +1705,13 @@ async function _maybeCompressMemoryImpl(sessionId, opts = {}) {
   //   注意 stamp 必须先声明 — 顺序敏感。
   const tlLine = parseTimelineBlock(raw);
   if (tlLine) {
+    // dayKey 必须写:自动合并按 dayKey 把同一天的多行并成一行,时间线页的
+    // generateMissingDays 也靠它判断哪天已有。overflow 只取最旧的一天,所以
+    // 用第一条的日期就是这一行的日期。
     const tlRow = {
       id: db.newId(),
       sessionId,
+      dayKey: dayKeyOf(overflow[0].createdAt),
       summary: tlLine,
       fromTs: overflow[0].createdAt,
       toTs:   overflow[overflow.length - 1].createdAt,
@@ -1730,15 +1747,19 @@ async function _maybeCompressMemoryImpl(sessionId, opts = {}) {
 
   // archivedIntoMemoryId 指向第一张卡 — UI 的「点开看被总结的 N 条聊天」
   // 只需要知道这段 overflow 折在哪个 memory id 后面,任意一张卡都行。
-  for (const msg of overflow) {
-    msg.archived = true;
-    msg.archivedAt = stamp;
-    msg.archivedIntoMemoryId = newMems[0].id;
-  }
-  await db.txnPut({
-    memories: newMems,
-    chatMessages: overflow,
-  });
+  // 只在同一个 tx 里给「当前最新的那一行」补三个归档字段:overflow 是调 AI 前
+  // 读的,等待期间用户可能领了其中的红包(claimed)或删了某条,整行写回会把
+  // 领取状态盖掉(可能重复领钱)、把删掉的消息写回来。
+  const archiveFields = (m) => {
+    m.archived = true;
+    m.archivedAt = stamp;
+    m.archivedIntoMemoryId = newMems[0].id;
+    return m;
+  };
+  await db.txnPutPatch(
+    { memories: newMems },
+    { chatMessages: overflow.map(msg => [msg.id, archiveFields]) },
+  );
   // 每张卡独立 embed — 故事粒度比单大段更精准,vector recall 能命中具体段落。
   for (const m of newMems) {
     embedding.embedMemory(m).catch(e => console.warn('[context] embed failed:', e));
@@ -1763,8 +1784,10 @@ async function maybeAutoMergeTimeline(sessionId) {
   const rows = (await db.query('timeline', 'sessionId', sessionId)).filter(t => !t.mergedInto);
   const byDay = new Map();
   for (const t of rows) {
-    const dk = t.dayKey;
-    if (!dk || dk.includes('~') || dk === today) continue;  // 无 dayKey / 区间行 / 今天 → 不压
+    // 老版本压缩写的行没有 dayKey(当时漏了),按它的 fromTs 补出日期一起合并,
+    // 不然这些行永远不合并、时间索引每压一次就多一行。
+    const dk = t.dayKey || (t.fromTs != null ? dayKeyOf(t.fromTs) : null);
+    if (!dk || dk.includes('~') || dk === today) continue;  // 无日期 / 区间行 / 今天 → 不压
     if (!byDay.has(dk)) byDay.set(dk, []);
     byDay.get(dk).push(t);
   }
@@ -1904,12 +1927,13 @@ export { DEFAULT_MEMORY_SYS };
 //
 // Behavior:
 //   1. Find the target msg's createdAt (T).
-//   2. Unarchive any msg in this session with createdAt >= T (clear archived /
-//      archivedAt / archivedIntoMemoryId).
-//   3. Delete any memory whose toMsgId points to a msg with createdAt >= T —
-//      that's the set of memories whose coverage overlaps the redo window.
-//      Memories that are entirely older than T stay (they cover content the
-//      user is NOT redoing).
+//   2. Pick the memories whose coverage ends at or after T (toMsgId's
+//      createdAt, falling back to memory.toTs) — they overlap the redo window
+//      and get deleted. Memories entirely older than T stay.
+//   3. Unarchive every msg from the earliest start among those memories (or T,
+//      whichever is earlier) — a memory straddling T is deleted whole, so the
+//      part of it before T must come back too, or it'd be archived with no
+//      summary left.
 //   4. Run maybeCompressMemory once so fresh L1 summaries get generated for
 //      the newly-unarchived overflow.
 //
@@ -1921,31 +1945,43 @@ export async function resummarizeFrom(sessionId, fromMsgId) {
   const target = await db.get('chatMessages', fromMsgId);
   if (!target) throw new Error(`resummarizeFrom: msg ${fromMsgId} not found`);
   const T = target.createdAt;
-  // Unarchive
   const allMsgs = await db.query('chatMessages', 'sessionId', sessionId);
-  for (const m of allMsgs) {
-    if (m.archived && m.createdAt >= T) {
-      delete m.archived;
-      delete m.archivedAt;
-      delete m.archivedIntoMemoryId;
-      await db.set('chatMessages', m);
-    }
-  }
-  // Drop overlapping memories
   const allMems = await db.query('memories', 'sessionId', sessionId);
   // Build a quick lookup: msgId → createdAt
   const tsOf = new Map(allMsgs.map(m => [m.id, m.createdAt]));
-  for (const mem of allMems) {
-    const toTs = tsOf.get(mem.toMsgId);
-    // If we can't resolve the to-msg (orphan), be conservative: drop the
-    // memory, since we can't tell what it covered.
-    if (toTs == null || toTs >= T) {
-      // 连同它的 embedding 一起删,否则反复「重新生成总结」会留孤儿向量,
-      // 每次召回都白算 cosine(L2 那条路径修过,这条之前漏了)。
-      const embs = await db.query('embeddings', 'sourceId', mem.id);
-      for (const emb of embs) await db.del('embeddings', emb.id);
-      await db.del('memories', mem.id);
-    }
+
+  // 先定要删哪些记忆:覆盖范围的终点落在 T 及以后的。终点先看 toMsgId 对应的
+  // 消息,消息被删了再看 memory 自己记的 toTs;两样都没有(真孤儿)才保守删掉。
+  const dropped = allMems.filter(mem => {
+    const toTs = tsOf.get(mem.toMsgId) ?? mem.toTs;
+    return toTs == null || toTs >= T;
+  });
+  const droppedIds = new Set(dropped.map(m => m.id));
+
+  // 解档起点 = T 和被删记忆的最早起点里更早的那个。一条记忆盖第 1–20 条、从
+  // 第 10 条重新总结时,这条记忆整条会被删;只解档第 10 条以后的话,第 1–9 条
+  // 仍是归档状态、摘要又没了,模型就永远看不到它们。
+  let unarchiveFrom = T;
+  for (const mem of dropped) {
+    const fromTs = tsOf.get(mem.fromMsgId) ?? mem.fromTs;
+    if (fromTs != null && fromTs < unarchiveFrom) unarchiveFrom = fromTs;
+  }
+  const unarchive = (m) => {
+    delete m.archived;
+    delete m.archivedAt;
+    delete m.archivedIntoMemoryId;
+    return m;
+  };
+  const toUnarchive = allMsgs.filter(m => m.archived
+    && (m.createdAt >= unarchiveFrom || droppedIds.has(m.archivedIntoMemoryId)));
+  await db.txnPutPatch({}, { chatMessages: toUnarchive.map(m => [m.id, unarchive]) });
+
+  for (const mem of dropped) {
+    // 连同它的 embedding 一起删,否则反复「重新生成总结」会留孤儿向量,
+    // 每次召回都白算 cosine(L2 那条路径修过,这条之前漏了)。
+    const embs = await db.query('embeddings', 'sourceId', mem.id);
+    for (const emb of embs) await db.del('embeddings', emb.id);
+    await db.del('memories', mem.id);
   }
   // Re-trigger compression so the unarchived msgs get a new summary.
   return await maybeCompressMemory(sessionId);

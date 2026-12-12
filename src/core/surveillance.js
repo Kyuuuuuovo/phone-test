@@ -228,6 +228,8 @@ export async function generateSnapshot(cameraId) {
   };
 
   const now = Date.now();
+  // 等 AI 的这段时间里机位可能被删了 —— 那就不再写画面,免得留下没有机位的孤儿记录。
+  if (!(await db.get('cameras', camera.id))) return safe;
   await db.set('activityLog', {
     id: db.newId(),
     cameraId: camera.id,
@@ -252,9 +254,12 @@ export async function generateSnapshot(cameraId) {
   // Spy mode + noticed flips the camera into "discovered" state (sticky —
   // we don't unset it on later snapshots). Once discovered, future snapshots
   // get the discoveredHint above so the model knows the world has changed.
+  // 只在最新的那一行上补 discoveredAt:camera 是调 AI 前读的,整行写回会把
+  // 等待期间的换机位、转角度、改同步开关回滚掉,机位被删了还会复活。
   if (camera.mode === 'spy' && safe.noticed && !camera.discoveredAt) {
-    camera.discoveredAt = now;
-    await db.set('cameras', camera);
+    await db.patchRow('cameras', camera.id, c => {
+      if (c.mode === 'spy' && !c.discoveredAt) c.discoveredAt = now;
+    });
   }
 
   return safe;

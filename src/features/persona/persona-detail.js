@@ -168,6 +168,10 @@ export async function mountPersonaDetail(container, params, router) {
       await db.set('chatSessions', s);
     }
     await db.del('personas', id);
+    // 删的是「当前人设」时一起清掉,否则之后新建的会话都绑着一个不存在的 id。
+    await db.updateSettings(s => {
+      if (s.activePersonaId === id) s.activePersonaId = null;
+    });
     router.back();
   };
 

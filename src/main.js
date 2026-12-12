@@ -155,6 +155,7 @@ async function boot() {
   // T23 周期 → 打卡 migration — DB_VERSION 14 后老 cycle / cycleSymptoms 数据
   // 迁移到 checkinTypes(kind='period')+ checkins。幂等(settings flag 防重跑)。
   await migrateCycleToCheckin().catch(err => console.warn('[migrate] cycle→checkin failed:', err));
+  await restoreMigratedCycleSymptoms().catch(err => console.warn('[migrate] restore symptoms failed:', err));
 
   // 先渲染 shell —— applyTheme 里的 applyWallpaper 需要 .phone-frame 已经在
   // DOM 里(它把背景图设到 frame 上)。之前是 applyTheme 先跑、renderShell
@@ -919,6 +920,48 @@ async function migrateCycleToCheckin() {
   for (const s of symptoms) await db.del('cycleSymptoms', s.id);
   await db.updateSettings(s => { s.cycleToCheckinMigrated = true; });
   console.log(`[migrate] cycle→checkin: 1 type + ${(cycle.history?.length || 0)} 段 history + ${symptoms.length} 症状 已迁`);
+}
+
+// 上面的 T23 迁移把老症状搬成了 period 类型下的打卡行(note 以「症状:」开头),
+// 再删了 cycleSymptoms 原行;可是后来周期 app 的「症状」tab 仍然只读
+// cycleSymptoms,这些老症状就再也看不到了(数据还在,只是没人读)。这里一次性
+// 把它们搬回 cycleSymptoms,并删掉对应的打卡行。没跑过 T23 迁移的用户找不到
+// 这种行,直接标记完成。
+async function restoreMigratedCycleSymptoms() {
+  const settings = (await db.get('settings', 'default')) || {};
+  if (settings.cycleSymptomsRestoredV1) return;
+  const KIND_BY_LABEL = { '痛经': 'cramp', '头痛': 'headache', '情绪低': 'mood', '量': 'flow', '其他': 'note' };
+  const periodTypes = (await db.getAll('checkinTypes')).filter(t => t.kind === 'period');
+  let restored = 0;
+  for (const pt of periodTypes) {
+    const rows = await db.query('checkins', 'typeId', pt.id);
+    for (const ck of rows) {
+      const note = typeof ck.note === 'string' ? ck.note : '';
+      if (!note.startsWith('症状:')) continue;
+      // 迁移时的格式:「症状:<标签>[ · 程度 N][ · 备注]」,备注里自己也可能有「 · 」。
+      const parts = note.split(' · ');
+      const label = parts.shift().slice('症状:'.length);
+      let severity = null;
+      if (parts[0] && /^程度 \d$/.test(parts[0])) severity = Number(parts.shift().slice(3));
+      const rest = parts.join(' · ');
+      const kind = KIND_BY_LABEL[label] || 'note';
+      await db.txnPutPatch({
+        cycleSymptoms: [{
+          id: db.newId(),
+          dayKey: ck.dayKey,
+          kind,
+          ...(severity ? { severity } : {}),
+          // 认不出的标签(老数据里写的就是 kind 原文)留在备注里,不丢信息
+          note: KIND_BY_LABEL[label] ? (rest || null) : [label, rest].filter(Boolean).join(' · '),
+          createdAt: ck.checkedAt || Date.now(),
+        }],
+      });
+      await db.del('checkins', ck.id);
+      restored++;
+    }
+  }
+  await db.updateSettings(s => { s.cycleSymptomsRestoredV1 = true; });
+  if (restored > 0) console.log(`[migrate] 老症状搬回 cycleSymptoms:${restored} 条`);
 }
 
 // 重置一个会话的记忆 — 支持 opts 让 user 选删什么(memories / timeline /
